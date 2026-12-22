@@ -41,7 +41,6 @@ namespace
   volatile uint32_t g_lastEdgeUs = 0;
   volatile uint8_t g_lastLevel = LOW;
   volatile bool g_captureOverflow = false;
-  bool g_radioReady = false;
 
   void onRadioDataEdge()
   {
@@ -92,7 +91,7 @@ namespace
     return value;
   }
 
-  void configureRadio()
+  bool configureRadio()
   {
     uint8_t errors = 0;
 
@@ -109,21 +108,18 @@ namespace
 
       if (actual != expected)
       {
-        Serial.print("Mismatch at 0x");
-        Serial.print(address, HEX);
-
-        Serial.print(" expected=0x");
-        Serial.print(expected, HEX);
-
-        Serial.print(" actual=0x");
-        Serial.println(actual, HEX);
-
+        Serial.printf("Mismatch at 0x%x\n", address);
+        Serial.printf(" expected=0x%x\n", expected);
+        Serial.printf(" actual=0x%x\n", actual);
         errors++;
       }
     }
 
-    Serial.print("Configuration mismatches: ");
-    Serial.println(errors);
+    if (errors)
+    {
+      Serial.printf("Configuration mismatches: %d\n", errors);
+      return false;
+    }
 
     // Select DOUT on GPO4
     uint8_t io = readRegister(0x40);
@@ -136,10 +132,9 @@ namespace
 
     uint8_t state = readRegister(0x47);
 
-    Serial.print("Operating state: 0x");
-    Serial.println(state, HEX);
+    Serial.printf("Operating state: 0x%x\n", state);
 
-    g_radioReady = ((state & 0xE0) == 0x80);
+    return ((state & 0xE0) == 0x80);
   }
 
   bool isPreamblePulse(uint32_t duration)
@@ -253,15 +248,6 @@ namespace
     return false;
   }
 
-  void printHexByte(uint8_t value)
-  {
-    if (value < 0x10)
-    {
-      Serial.print('0');
-    }
-    Serial.print(value, HEX);
-  }
-
   void printCapture(const Pulse *pulses, uint16_t count, bool overflow)
   {
     if (count < 4)
@@ -269,42 +255,19 @@ namespace
       return;
     }
 
-    Serial.print("RF capture: ");
-    Serial.print(count);
-    Serial.print(" pulse intervals");
-    if (overflow)
-    {
-      Serial.print(" (truncated)");
-    }
-    Serial.println();
-
     DecodedFrame frame;
     if (decodeSomfyFrame(pulses, count, frame))
     {
-      Serial.print("Decoded 80-bit frame: ");
-      Serial.println();
-      Serial.print("Checksum: ");
-      Serial.println(frame.checksumValid ? "valid" : "invalid");
-      Serial.print("Counter: 0x");
-      printHexByte(frame.bytes[2]);
-      printHexByte(frame.bytes[3]);
-      Serial.println();
-      Serial.print("Button ID: 0x");
-      printHexByte(frame.bytes[4]);
-      Serial.println();
-      Serial.print("Remote ID: 0x");
-      printHexByte(frame.bytes[5]);
-      printHexByte(frame.bytes[6]);
-      Serial.println();
-      Serial.print("Constant data: 0x");
-      printHexByte(frame.bytes[7]);
-      printHexByte(frame.bytes[8]);
-      printHexByte(frame.bytes[9]);
-      Serial.println();
+      Serial.printf("Decoded 80-bit frame: \n");
+      Serial.printf("\tChecksum: %s\n", frame.checksumValid ? "valid" : "invalid");
+      Serial.printf("\tCounter: 0x%x\n", frame.bytes[0] | (frame.bytes[1] << 8) | (frame.bytes[2] << 16));
+      Serial.printf("\tButton ID: 0x%x 0x%x\n", frame.bytes[3], frame.bytes[4]);
+      Serial.printf("\tRemote ID: 0x%x%x\n", frame.bytes[5], frame.bytes[6]);
+      Serial.printf("\tConstant data: 0x%x%x%x\n", frame.bytes[7], frame.bytes[8], frame.bytes[9]);
     }
     else
     {
-      Serial.println("No complete 80-bit frame found.");
+      Serial.printf("No complete 80-bit frame found.\n");
     }
   }
 
@@ -320,6 +283,7 @@ namespace
       interrupts();
       return;
     }
+
     count = g_pulseCount;
     overflow = g_captureOverflow;
     for (uint16_t i = 0; i < count; ++i)
@@ -339,9 +303,7 @@ namespace
 void setup()
 {
   Serial.begin(115200);
-
-  Serial.println("\nRFM219SW / CMT2219A Somfy RTS receive monitor");
-  Serial.println("Receive only; no transmit or replay functionality.");
+  Serial.printf("CMT2219A Somfy RTS receive monitor\n");
 
   pinMode(kRadioFcsbPin, OUTPUT);
   digitalWrite(kRadioFcsbPin, HIGH);
@@ -352,11 +314,12 @@ void setup()
   SPI.setTX(kSpiMosiPin);
   SPI.setCS(kRadioCsPin);
   SPI.begin();
-  configureRadio();
 
-  if (!g_radioReady)
-  {
-    return;
+  if (!configureRadio()) {
+    Serial.printf("Radio configuration failed; check wiring.\n");
+    while (true) {
+      delay(1000);
+    }
   }
 
   pinMode(kRadioDataPin, INPUT);
@@ -367,12 +330,6 @@ void setup()
 
 void loop()
 {
-  if (!g_radioReady)
-  {
-    delay(1000);
-    return;
-  }
-
   if (g_pulseCount > 0)
   {
     processCapture();
