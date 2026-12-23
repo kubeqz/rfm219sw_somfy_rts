@@ -21,6 +21,7 @@ Wire the module's CMT2219A SPI and data pins to the Pico:
 | GP5 | CSB |
 | GP6 | GPO4 (DOUT) / demodulated data output |
 | GP7 | FCSB, keep high in normal receive mode |
+| GP8 | Matched-command pulse output, active high for 100 ms |
 
 Use the module's pin labels and its datasheet: board revisions can differ.
 The CMT2219A uses a 3+1-wire SPI interface with a shared SDA data pin; the
@@ -28,3 +29,6 @@ series resistor isolates the Pico's MOSI output while the receiver drives
 data during reads. The CMT2219A is a 1.8-3.6 V device; do not connect 5 V
 logic or supply.
 Attach an appropriate 433 MHz antenna and observe local radio regulations.
+GP8 pulses when the decoded remote ID is `0x9c32` and the button ID is `0xe0`.
+It is a logic-level signal; use a suitable driver for external loads. After a
+match, data-edge capture is disabled for one second before reception resumes.
