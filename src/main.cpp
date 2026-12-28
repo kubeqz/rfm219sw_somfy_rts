@@ -18,6 +18,12 @@ namespace
 void setup()
 {
   Serial.begin(SerialBaudRate);
+
+  while (!Serial)
+  {
+    delay(10);
+  }
+
   Serial.printf("CMT2219A Somfy RTS receive monitor\n");
 
   GpioHal::configureOutput(TriggerOutputPin, false);
@@ -35,10 +41,12 @@ void setup()
 void loop()
 {
   const int16_t buttonId = g_somfyReceiver.pollForButtonId();
-  if (buttonId == TargetButtonId)
+  if (buttonId != SomfyRtsReceiver::NoButton)
   {
     if (!g_triggerPulseActive)
     {
+      Serial.printf("Trigger pulse started.\n");
+
       GpioHal::writeLevel(TriggerOutputPin, true);
       g_triggerPulseActive = true;
       g_triggerPulseStartMs = millis();
@@ -51,6 +59,8 @@ void loop()
     GpioHal::writeLevel(TriggerOutputPin, false);
     g_triggerPulseActive = false;
     g_somfyReceiver.resumeReception();
+
+    Serial.printf("Trigger pulse completed.\n");
   }
 
   delay(1);

@@ -168,7 +168,7 @@ int16_t SomfyRtsReceiver::processCompletedCapture()
   uint16_t capturedCount;
 
   noInterrupts();
-  if (m_pulseCount == 0 || micros() - m_lastEdgeUs <= CaptureIdleTimeoutUs)
+  if ((m_pulseCount == 0) || ((micros() - m_lastEdgeUs) <= CaptureIdleTimeoutUs))
   {
     interrupts();
     return NoButton;
@@ -176,6 +176,9 @@ int16_t SomfyRtsReceiver::processCompletedCapture()
 
   capturedCount = m_pulseCount;
   GpioHal::detachChangeInterrupt(RadioDataPin);
+
+  Serial.printf("Captured %d pulses.\n", capturedCount);
+
   for (uint16_t i = 0; i < capturedCount; ++i)
   {
     capturedPulses[i].durationUs = m_pulses[i].durationUs;
