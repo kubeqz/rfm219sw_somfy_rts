@@ -18,11 +18,7 @@ namespace
 void setup()
 {
   Serial.begin(SerialBaudRate);
-
-  while (!Serial)
-  {
-    delay(10);
-  }
+  delay(1000);
 
   Serial.printf("CMT2219A Somfy RTS receive monitor\n");
 
