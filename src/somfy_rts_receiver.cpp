@@ -70,6 +70,12 @@ bool SomfyRtsReceiver::begin()
   return true;
 }
 
+unsigned SomfyRtsReceiver::getRssi()
+{
+  const uint8_t rssi = m_spi.readRegister(0x45);
+  return static_cast<unsigned>(rssi);
+}
+
 int16_t SomfyRtsReceiver::pollForButtonId()
 {
   if (m_receptionPaused)
@@ -177,8 +183,6 @@ int16_t SomfyRtsReceiver::processCompletedCapture()
   capturedCount = m_pulseCount;
   GpioHal::detachChangeInterrupt(RadioDataPin);
 
-  Serial.printf("Captured %d pulses.\n", capturedCount);
-
   for (uint16_t i = 0; i < capturedCount; ++i)
   {
     capturedPulses[i].durationUs = m_pulses[i].durationUs;
@@ -197,7 +201,6 @@ int16_t SomfyRtsReceiver::processCompletedCapture()
   SomfyFrame frame;
   if (!decodeFrame(capturedPulses, capturedCount, frame))
   {
-    Serial.printf("No complete 80-bit frame found.\n");
     resumeReception();
     return NoButton;
   }

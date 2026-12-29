@@ -36,7 +36,17 @@ void setup()
 
 void loop()
 {
+  static uint32_t rssiReadCounter = 0;
   const int16_t buttonId = g_somfyReceiver.pollForButtonId();
+
+  rssiReadCounter++;
+  if (rssiReadCounter >= 1000) {
+    rssiReadCounter = 0;
+
+    const uint8_t rssi = g_somfyReceiver.getRssi();
+    Serial.printf("RSSI: %d\n", rssi);
+  }
+
   if (buttonId != SomfyRtsReceiver::NoButton)
   {
     if (!g_triggerPulseActive)

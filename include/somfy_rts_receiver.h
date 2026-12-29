@@ -16,6 +16,8 @@ public:
   int16_t pollForButtonId();
   void resumeReception();
 
+  unsigned getRssi();
+
 private:
   enum
   {
