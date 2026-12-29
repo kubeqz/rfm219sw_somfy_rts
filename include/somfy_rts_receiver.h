@@ -21,15 +21,16 @@ public:
 private:
   enum
   {
-    MaxCapturedPulses = 512,
     FrameLength = 10,
     FrameBitCount = FrameLength * 8
   };
 
-  struct Pulse
+  enum class DetectionStage : uint8_t
   {
-    uint16_t durationUs;
-    bool level;
+    Preamble,
+    SoftwareSync,
+    Payload,
+    FrameReady
   };
 
   struct SomfyFrame
@@ -40,21 +41,32 @@ private:
 
   static SomfyRtsReceiver *s_activeReceiver;
 
-  volatile Pulse m_pulses[MaxCapturedPulses];
-  volatile uint16_t m_pulseCount;
-  volatile uint32_t m_lastEdgeUs;
-  volatile bool m_lastLevel;
+  volatile DetectionStage m_stage;
+  volatile uint8_t m_frameBytes[FrameLength];
+  uint32_t m_lastEdgeUs;
+  bool m_lastLevel;
+  uint32_t m_pendingDurationUs;
+  bool m_pendingLevel;
+  bool m_hasPendingPulse;
+  uint8_t m_preamblePulseCount;
+  uint8_t m_halfSymbolCount;
+  bool m_firstHalfLevel;
   bool m_receptionPaused;
   SpiHal m_spi;
 
   static void handleDataEdgeInterrupt();
   void recordEdge();
+  void flushSettledPulse();
+  void processPulse(uint32_t durationUs, bool level);
   void startEdgeCapture();
+  void restartDetection();
+  void resetToPreamble();
+  void detectPreamble(uint32_t durationUs);
+  void detectSoftwareSync(uint32_t durationUs, bool level);
+  void detectPayload(uint32_t durationUs, bool level);
+  bool processHalfSymbol(bool level);
   bool configureRadio();
-  int16_t processCompletedCapture();
-  static bool isPreambleDuration(uint32_t durationUs);
-  static bool decodeFrame(const Pulse *pulses, uint16_t pulseCount,
-                          SomfyFrame &frame);
+  static void decodeFrame(const uint8_t *obfuscatedBytes, SomfyFrame &frame);
   static void printFrame(const SomfyFrame &frame);
   static bool isFromTargetRemote(const SomfyFrame &frame);
 };

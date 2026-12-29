@@ -2,9 +2,12 @@
 
 PlatformIO project for a Raspberry Pi Pico / RP2040 and an RFM219SW module
 based on the CMT2219A. It writes the CMT2219A's 62-register RFPDK profile
-over SPI, then captures the module's demodulated DATA output. Captures are
-printed as pulse durations; complete 80-bit frames are de-obfuscated, checked
-with the reference decoder's checksum, and printed with their parsed fields.
+over SPI, then decodes the module's demodulated DATA output in the edge
+interrupt. Spikes of 100 us or less are filtered out, and a staged detector
+looks for the hardware sync preamble, then the software sync, then the 80
+Manchester payload symbols. Complete frames are de-obfuscated and checked with
+the reference decoder's checksum. Frames that fail it are rejected, and the
+parsed fields are printed.
 The project does not transmit or replay.
 
 ## Hardware

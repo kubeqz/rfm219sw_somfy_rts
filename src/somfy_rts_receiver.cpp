@@ -17,16 +17,20 @@ namespace
   constexpr uint8_t RxOperatingState = 0x80;
   constexpr uint32_t ModeSwitchDelayMs = 10;
 
-  constexpr uint32_t CaptureIdleTimeoutUs = 12000;
-  constexpr uint16_t MinPulsesToDecode = 4;
   constexpr uint32_t GlitchMaxUs = 100;
-  constexpr uint32_t HalfSymbolMinUs = 500;
-  constexpr uint32_t HalfSymbolMaxUs = 800;
-  constexpr uint32_t HalfSymbolUs = 650;
-  constexpr uint32_t PreambleMinUs = 2400;
-  constexpr uint32_t PreambleMaxUs = 2700;
-  constexpr uint32_t SoftwareSyncMinUs = 4700;
-  constexpr uint32_t SoftwareSyncMaxUs = 5000;
+  // Nominal Somfy timings are 640 us half symbols, 2560 us hardware sync and
+  // 4850 us software sync. The demodulator shortens highs and stretches lows
+  // by roughly 100 us each, so the windows are asymmetric around nominal.
+  constexpr uint32_t ShortPulseMinUs = 400;
+  constexpr uint32_t ShortPulseMaxUs = 960;
+  constexpr uint32_t LongPulseMinUs = 960;
+  constexpr uint32_t LongPulseMaxUs = 1700;
+  constexpr uint32_t PreambleMinUs = 2200;
+  constexpr uint32_t PreambleMaxUs = 2900;
+  // First frames carry two hardware sync symbols (four pulses), repeats seven.
+  constexpr uint8_t MinPreamblePulses = 4;
+  constexpr uint32_t SoftwareSyncMinUs = 4000;
+  constexpr uint32_t SoftwareSyncMaxUs = 5500;
 
   constexpr uint8_t KeyByte = 0;
   constexpr uint8_t ChecksumByte = 1;
@@ -45,13 +49,39 @@ namespace
 
   constexpr uint8_t TargetRemoteIdHigh = 0x9C;
   constexpr uint8_t TargetRemoteIdLow = 0x32;
+
+  bool isPreambleDuration(uint32_t durationUs)
+  {
+    return durationUs > PreambleMinUs && durationUs < PreambleMaxUs;
+  }
+
+  bool isSoftwareSyncDuration(uint32_t durationUs)
+  {
+    return durationUs > SoftwareSyncMinUs && durationUs < SoftwareSyncMaxUs;
+  }
+
+  // Returns how many Manchester half symbols a pulse spans, or 0 if invalid.
+  uint8_t halfSymbolsInPulse(uint32_t durationUs)
+  {
+    if (durationUs > ShortPulseMinUs && durationUs < ShortPulseMaxUs)
+    {
+      return 1;
+    }
+    if (durationUs >= LongPulseMinUs && durationUs < LongPulseMaxUs)
+    {
+      return 2;
+    }
+    return 0;
+  }
 }
 
 SomfyRtsReceiver *SomfyRtsReceiver::s_activeReceiver = nullptr;
 
 SomfyRtsReceiver::SomfyRtsReceiver()
-    : m_pulseCount(0), m_lastEdgeUs(0), m_lastLevel(false),
-      m_receptionPaused(false)
+    : m_stage(DetectionStage::Preamble), m_frameBytes{}, m_lastEdgeUs(0),
+      m_lastLevel(false), m_pendingDurationUs(0), m_pendingLevel(false),
+      m_hasPendingPulse(false), m_preamblePulseCount(0), m_halfSymbolCount(0),
+      m_firstHalfLevel(false), m_receptionPaused(false)
 {
 }
 
@@ -83,11 +113,34 @@ int16_t SomfyRtsReceiver::pollForButtonId()
     return NoButton;
   }
 
-  if (m_pulseCount > 0)
+  noInterrupts();
+  flushSettledPulse();
+  interrupts();
+
+  if (m_stage != DetectionStage::FrameReady)
   {
-    return processCompletedCapture();
+    return NoButton;
   }
-  return NoButton;
+
+  // The ISR leaves the frame untouched until detection restarts.
+  uint8_t obfuscatedBytes[FrameLength];
+  for (uint8_t i = 0; i < FrameLength; ++i)
+  {
+    obfuscatedBytes[i] = m_frameBytes[i];
+  }
+
+  SomfyFrame frame;
+  decodeFrame(obfuscatedBytes, frame);
+  printFrame(frame);
+
+  if (!frame.checksumValid || !isFromTargetRemote(frame))
+  {
+    restartDetection();
+    return NoButton;
+  }
+
+  m_receptionPaused = true;
+  return frame.bytes[ButtonIdByte];
 }
 
 void SomfyRtsReceiver::handleDataEdgeInterrupt()
@@ -101,27 +154,183 @@ void SomfyRtsReceiver::handleDataEdgeInterrupt()
 void SomfyRtsReceiver::recordEdge()
 {
   const uint32_t nowUs = micros();
-  const uint32_t elapsedUs = nowUs - m_lastEdgeUs;
   const bool newLevel = GpioHal::readLevel(RadioDataPin);
-
-  if (m_pulseCount < MaxCapturedPulses)
+  if (newLevel == m_lastLevel)
   {
-    const uint16_t index = m_pulseCount++;
-    m_pulses[index].durationUs =
-        static_cast<uint16_t>(elapsedUs > UINT16_MAX ? UINT16_MAX : elapsedUs);
-    m_pulses[index].level = m_lastLevel;
+    // Both edges of a spike were serviced by one interrupt.
+    return;
   }
 
+  const uint32_t durationUs = nowUs - m_lastEdgeUs;
+  const bool pulseLevel = m_lastLevel;
   m_lastEdgeUs = nowUs;
   m_lastLevel = newLevel;
+
+  // Pulses are held back by one edge so that a spike and the pulse after it
+  // can be folded into the pulse that the spike interrupted.
+  if (durationUs <= GlitchMaxUs)
+  {
+    if (m_hasPendingPulse)
+    {
+      m_pendingDurationUs += durationUs;
+    }
+    return;
+  }
+
+  if (m_hasPendingPulse && pulseLevel == m_pendingLevel)
+  {
+    m_pendingDurationUs += durationUs;
+    return;
+  }
+
+  if (m_hasPendingPulse)
+  {
+    processPulse(m_pendingDurationUs, m_pendingLevel);
+  }
+  m_pendingDurationUs = durationUs;
+  m_pendingLevel = pulseLevel;
+  m_hasPendingPulse = true;
+}
+
+// Must run with interrupts disabled. Releases the held-back pulse once the
+// line has kept the opposite level longer than a spike, so the pulse can no
+// longer grow. Without this, a frame ending low would wait for the next edge.
+void SomfyRtsReceiver::flushSettledPulse()
+{
+  if (m_hasPendingPulse && m_lastLevel != m_pendingLevel &&
+      micros() - m_lastEdgeUs > GlitchMaxUs)
+  {
+    m_hasPendingPulse = false;
+    processPulse(m_pendingDurationUs, m_pendingLevel);
+  }
+}
+
+void SomfyRtsReceiver::processPulse(uint32_t durationUs, bool level)
+{
+  switch (m_stage)
+  {
+  case DetectionStage::Preamble:
+    detectPreamble(durationUs);
+    break;
+  case DetectionStage::SoftwareSync:
+    detectSoftwareSync(durationUs, level);
+    break;
+  case DetectionStage::Payload:
+    detectPayload(durationUs, level);
+    break;
+  case DetectionStage::FrameReady:
+    break;
+  }
 }
 
 void SomfyRtsReceiver::startEdgeCapture()
 {
-  m_pulseCount = 0;
   m_lastLevel = GpioHal::readLevel(RadioDataPin);
   m_lastEdgeUs = micros();
   GpioHal::attachChangeInterrupt(RadioDataPin, handleDataEdgeInterrupt);
+}
+
+void SomfyRtsReceiver::restartDetection()
+{
+  noInterrupts();
+  resetToPreamble();
+  interrupts();
+}
+
+void SomfyRtsReceiver::resetToPreamble()
+{
+  m_preamblePulseCount = 0;
+  m_stage = DetectionStage::Preamble;
+}
+
+void SomfyRtsReceiver::detectPreamble(uint32_t durationUs)
+{
+  if (!isPreambleDuration(durationUs))
+  {
+    m_preamblePulseCount = 0;
+    return;
+  }
+
+  if (++m_preamblePulseCount >= MinPreamblePulses)
+  {
+    m_stage = DetectionStage::SoftwareSync;
+  }
+}
+
+void SomfyRtsReceiver::detectSoftwareSync(uint32_t durationUs, bool level)
+{
+  if (isPreambleDuration(durationUs))
+  {
+    return;
+  }
+
+  if (!level || !isSoftwareSyncDuration(durationUs))
+  {
+    resetToPreamble();
+    return;
+  }
+
+  for (uint8_t i = 0; i < FrameLength; ++i)
+  {
+    m_frameBytes[i] = 0;
+  }
+  m_halfSymbolCount = 0;
+  m_stage = DetectionStage::Payload;
+}
+
+void SomfyRtsReceiver::detectPayload(uint32_t durationUs, bool level)
+{
+  const uint8_t halfSymbols = halfSymbolsInPulse(durationUs);
+  bool valid = halfSymbols != 0;
+
+  for (uint8_t i = 0;
+       valid && i < halfSymbols && m_stage == DetectionStage::Payload; ++i)
+  {
+    valid = processHalfSymbol(level);
+  }
+
+  if (!valid)
+  {
+    resetToPreamble();
+    detectPreamble(durationUs);
+  }
+}
+
+bool SomfyRtsReceiver::processHalfSymbol(bool level)
+{
+  // The first half symbol is the low gap that follows the software sync.
+  if (m_halfSymbolCount == 0)
+  {
+    m_halfSymbolCount = 1;
+    return !level;
+  }
+
+  const uint8_t position = m_halfSymbolCount - 1;
+  const uint8_t bitIndex = position / 2;
+  m_halfSymbolCount++;
+
+  if (position % 2 != 0)
+  {
+    // Manchester requires a transition in the middle of every symbol.
+    return level != m_firstHalfLevel;
+  }
+
+  // A low-to-high symbol encodes 1, so the first half alone gives the bit.
+  // This also covers the last bit, whose low second half can merge into the
+  // inter-frame gap and never end with an edge.
+  m_firstHalfLevel = level;
+  if (!level)
+  {
+    const uint8_t byteIndex = bitIndex / 8;
+    m_frameBytes[byteIndex] = static_cast<uint8_t>(
+        m_frameBytes[byteIndex] | (0x80 >> (bitIndex % 8)));
+  }
+
+  if (bitIndex + 1 == FrameBitCount)
+  {
+    m_stage = DetectionStage::FrameReady;
+  }
+  return true;
 }
 
 void SomfyRtsReceiver::resumeReception()
@@ -129,7 +338,7 @@ void SomfyRtsReceiver::resumeReception()
   if (m_receptionPaused)
   {
     m_receptionPaused = false;
-    startEdgeCapture();
+    restartDetection();
   }
 }
 
@@ -168,160 +377,31 @@ bool SomfyRtsReceiver::configureRadio()
   return true;
 }
 
-int16_t SomfyRtsReceiver::processCompletedCapture()
-{
-  Pulse capturedPulses[MaxCapturedPulses];
-  uint16_t capturedCount;
-
-  noInterrupts();
-  if ((m_pulseCount == 0) || ((micros() - m_lastEdgeUs) <= CaptureIdleTimeoutUs))
-  {
-    interrupts();
-    return NoButton;
-  }
-
-  capturedCount = m_pulseCount;
-  GpioHal::detachChangeInterrupt(RadioDataPin);
-
-  for (uint16_t i = 0; i < capturedCount; ++i)
-  {
-    capturedPulses[i].durationUs = m_pulses[i].durationUs;
-    capturedPulses[i].level = m_pulses[i].level;
-  }
-  m_pulseCount = 0;
-  m_receptionPaused = true;
-  interrupts();
-
-  if (capturedCount < MinPulsesToDecode)
-  {
-    resumeReception();
-    return NoButton;
-  }
-
-  SomfyFrame frame;
-  if (!decodeFrame(capturedPulses, capturedCount, frame))
-  {
-    resumeReception();
-    return NoButton;
-  }
-
-  printFrame(frame);
-  if (!isFromTargetRemote(frame))
-  {
-    resumeReception();
-    return NoButton;
-  }
-  return frame.bytes[ButtonIdByte];
-}
-
-bool SomfyRtsReceiver::isPreambleDuration(uint32_t durationUs)
-{
-  return durationUs > PreambleMinUs && durationUs < PreambleMaxUs;
-}
-
-bool SomfyRtsReceiver::decodeFrame(const Pulse *pulses, uint16_t pulseCount,
+void SomfyRtsReceiver::decodeFrame(const uint8_t *obfuscatedBytes,
                                    SomfyFrame &frame)
 {
-  for (uint16_t syncIndex = 1; syncIndex < pulseCount; ++syncIndex)
+  frame.bytes[KeyByte] = obfuscatedBytes[KeyByte];
+  for (uint8_t i = 1; i < FrameLength; ++i)
   {
-    const uint32_t syncDurationUs = pulses[syncIndex].durationUs;
-    if (syncDurationUs <= SoftwareSyncMinUs ||
-        syncDurationUs >= SoftwareSyncMaxUs)
-    {
-      continue;
-    }
-
-    if (!isPreambleDuration(pulses[syncIndex - 1].durationUs))
-    {
-      continue;
-    }
-
-    uint8_t bits[FrameBitCount] = {};
-    uint8_t bitCount = 0;
-    uint8_t currentBit = 1;
-    bool awaitingSecondHalfSymbol = false;
-    bool timingValid = true;
-    bool isFirstDataPulse = true;
-
-    for (uint16_t i = syncIndex + 1;
-         i < pulseCount && bitCount < FrameBitCount; ++i)
-    {
-      uint32_t durationUs = pulses[i].durationUs;
-      if (isFirstDataPulse)
-      {
-        // The sync pulse ends mid-symbol; discard its trailing half symbol.
-        durationUs = durationUs > HalfSymbolUs ? durationUs - HalfSymbolUs : 0;
-        isFirstDataPulse = false;
-      }
-      if (durationUs <= GlitchMaxUs)
-      {
-        continue;
-      }
-
-      if (durationUs > 2 * HalfSymbolMinUs &&
-          durationUs < 2 * HalfSymbolMaxUs)
-      {
-        currentBit = currentBit == 1 ? 0 : 1;
-        bits[bitCount++] = currentBit;
-      }
-      else if (durationUs > HalfSymbolMinUs &&
-               durationUs < HalfSymbolMaxUs)
-      {
-        if (awaitingSecondHalfSymbol)
-        {
-          awaitingSecondHalfSymbol = false;
-        }
-        else
-        {
-          awaitingSecondHalfSymbol = true;
-          bits[bitCount++] = currentBit;
-        }
-      }
-      else
-      {
-        timingValid = false;
-        break;
-      }
-    }
-
-    if (!timingValid || bitCount != FrameBitCount)
-    {
-      continue;
-    }
-
-    uint8_t obfuscatedBytes[FrameLength] = {};
-    for (uint8_t bit = 0; bit < FrameBitCount; ++bit)
-    {
-      if (bits[bit] != 0)
-      {
-        obfuscatedBytes[bit / 8] |= static_cast<uint8_t>(0x80 >> (bit % 8));
-      }
-    }
-
-    frame.bytes[KeyByte] = obfuscatedBytes[KeyByte];
-    for (uint8_t i = 1; i < FrameLength; ++i)
-    {
-      frame.bytes[i] = obfuscatedBytes[i - 1] ^ obfuscatedBytes[i];
-    }
-
-    // Same checksum procedure and key handling as the MSP430 reference decoder.
-    const uint8_t receivedChecksum = frame.bytes[ChecksumByte];
-    frame.bytes[KeyByte] = ChecksumKey;
-    frame.bytes[ChecksumByte] = 0;
-    uint8_t computedChecksum = 0;
-    for (uint8_t byte : frame.bytes)
-    {
-      computedChecksum ^= byte ^ (byte >> 4);
-    }
-    computedChecksum &= ChecksumMask;
-    frame.bytes[KeyByte] = ChecksumKey + 1;
-    frame.bytes[ChecksumByte] = receivedChecksum;
-    frame.checksumValid =
-        receivedChecksum ==
-        static_cast<uint8_t>(ChecksumHighNibble | computedChecksum);
-    return true;
+    frame.bytes[i] = obfuscatedBytes[i - 1] ^ obfuscatedBytes[i];
   }
-  return false;
+
+  // Same checksum procedure as the MSP430 reference decoder.
+  const uint8_t receivedKey = frame.bytes[KeyByte];
+  const uint8_t receivedChecksum = frame.bytes[ChecksumByte];
+  frame.bytes[KeyByte] = ChecksumKey;
+  frame.bytes[ChecksumByte] = 0;
+  uint8_t computedChecksum = 0;
+  for (uint8_t byte : frame.bytes)
+  {
+    computedChecksum ^= byte ^ (byte >> 4);
+  }
+  computedChecksum &= ChecksumMask;
+  frame.bytes[KeyByte] = receivedKey;
+  frame.bytes[ChecksumByte] = receivedChecksum;
+  frame.checksumValid =
+      receivedChecksum ==
+      static_cast<uint8_t>(ChecksumHighNibble | computedChecksum);
 }
 
 void SomfyRtsReceiver::printFrame(const SomfyFrame &frame)
@@ -331,10 +411,11 @@ void SomfyRtsReceiver::printFrame(const SomfyFrame &frame)
   Serial.printf("\tCounter: 0x%02x%02x\n", frame.bytes[CounterHighByte],
                 frame.bytes[CounterLowByte]);
   Serial.printf("\tButton ID: 0x%02x\n", frame.bytes[ButtonIdByte]);
-  Serial.printf("\tRemote ID: 0x%x%x\n", frame.bytes[RemoteIdHighByte],
+  Serial.printf("\tRemote ID: 0x%02x%02x\n", frame.bytes[RemoteIdHighByte],
                 frame.bytes[RemoteIdLowByte]);
-  Serial.printf("\tConstant data: 0x%x%x%x\n", frame.bytes[ConstantDataByte0],
-                frame.bytes[ConstantDataByte1], frame.bytes[ConstantDataByte2]);
+  Serial.printf("\tConstant data: 0x%02x%02x%02x\n",
+                frame.bytes[ConstantDataByte0], frame.bytes[ConstantDataByte1],
+                frame.bytes[ConstantDataByte2]);
 }
 
 bool SomfyRtsReceiver::isFromTargetRemote(const SomfyFrame &frame)
